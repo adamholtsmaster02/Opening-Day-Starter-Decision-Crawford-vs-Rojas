@@ -1,0 +1,538 @@
+---
+title: 'Opening Day Starter Decision: Crawford vs Rojas'
+author: "Adam Holtsmaster"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  word_document:
+    toc: yes
+    toc_depth: '3'
+  pdf_document:
+    toc: yes
+    toc_depth: '3'
+  html_document:
+    toc: yes
+    toc_depth: 3
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+# Executive summary
+
+This report answers two front-office questions using pitch-by-pitch data:
+
+1. **Opening Day decision:** Start **Crawford** or **Rojas**?
+2. **Call-up trigger:** If we start Rojas, **when do we call up Crawford**?
+
+**PURPOSE:** This is a *risk-adjusted roster decision*, not a simple comparison of minor-league outcomes vs MLB outcomes. Pitch-environment exposure used (velocity, breaking-ball frequency, pitch-mix complexity, movement/zone profiles) to quantify readiness and uncertainty.
+
+---
+
+# 1) Load packages
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(gt)
+library(entropy)
+library(stringr)
+library(lubridate)
+```
+
+---
+
+# 2) Read data
+
+> Place these CSVs in the same folder as this Rmd (or update the paths below):
+> - `Crawford_raw_data.csv` (MiLB pitch-by-pitch)
+> - `Rojas_raw_data.csv` (MLB pitch-by-pitch)
+> - `Rojas_raw_data_minor.csv` (AAA pitch-by-pitch)
+
+```{r}
+setwd("~/Desktop/Indy")
+
+# Crawford: MiLB pitch-by-pitch
+crawford <- read.csv("Crawford_raw_data.csv") %>%
+  mutate(player = "Crawford", env = "MiLB")
+
+# Rojas: MLB + MiLB pitch-by-pitch (AAA appended as additional evidence)
+rojas_mlb <- read.csv("Rojas_raw_data.csv") %>%
+  mutate(player = "Rojas", env = "MLB")
+
+rojas_aaa <- read.csv("Rojas_raw_data_minor.csv") %>%
+  mutate(player = "Rojas", env = "MiLB")
+
+rojas <- bind_rows(rojas_mlb, rojas_aaa)
+
+df <- bind_rows(crawford, rojas) %>%
+  mutate(game_date = as.Date(game_date))
+```
+
+Quick checks:
+
+```{r}
+df %>% count(player, env) %>% tidyr::pivot_wider(names_from = env, values_from = n, values_fill = 0) %>% gt()
+
+df %>% count(player, pitch_type, sort = TRUE) %>% group_by(player) %>% slice_head(n = 8) %>% ungroup() %>% gt()
+```
+
+---
+
+# 3) Create swing / whiff / zone features (from Statcast-like fields)
+
+Files include `description`, `zone`, `plate_x`, `plate_z`, `sz_top`, `sz_bot`.
+
+Derive:
+- `is_swing`: pitch resulted in a swing (foul, in-play, swinging strike, etc.)
+- `is_whiff`: swing-and-miss
+- `in_strike_zone`: based on plate location and strike-zone top/bottom
+
+```{r}
+is_swing_from_desc <- function(desc) {
+  # Conservative swing rules based on common Statcast descriptions.
+  # You can extend this list if your data uses different labels.
+  desc %in% c(
+    "swinging_strike", "swinging_strike_blocked",
+    "foul", "foul_tip", "foul_bunt",
+    "hit_into_play", "hit_into_play_no_out", "hit_into_play_score",
+    "missed_bunt"
+  )
+}
+
+is_whiff_from_desc <- function(desc) {
+  desc %in% c("swinging_strike", "swinging_strike_blocked", "missed_bunt")
+}
+
+# In-zone definition using sz_top/sz_bot and a common half-plate width ~0.83 ft
+in_zone <- function(px, pz, top, bot, half_width = 0.83) {
+  !is.na(px) & !is.na(pz) & !is.na(top) & !is.na(bot) &
+    (abs(px) <= half_width) & (pz >= bot) & (pz <= top)
+}
+
+df2 <- df %>%
+  mutate(
+    description = as.character(description),
+    is_swing = is_swing_from_desc(description),
+    is_whiff = is_whiff_from_desc(description),
+    in_strike_zone = in_zone(plate_x, plate_z, sz_top, sz_bot),
+    is_chase = is_swing & !in_strike_zone
+  )
+```
+
+---
+
+# 4) Pitch environment comparison
+
+## 4.1 Pitch mix
+
+```{r}
+pitch_mix <- df2 %>%
+  filter(!is.na(pitch_type)) %>%
+  count(player, pitch_type) %>%
+  group_by(player) %>%
+  mutate(pct = n / sum(n)) %>%
+  ungroup()
+
+pitch_mix %>%
+  arrange(player, desc(pct)) %>%
+  group_by(player) %>%
+  slice_head(n = 10) %>%
+  ungroup() %>%
+  gt() %>%
+  fmt_percent(columns = pct, decimals = 1)
+```
+
+```{r}
+ggplot(pitch_mix, aes(x = pitch_type, y = pct, group = player)) +
+  geom_col() +
+  facet_wrap(~player, ncol = 1) +
+  labs(title = "Pitches Faced", x = "Pitch type", y = "Percent of pitches")
+```
+
+## 4.2 Velocity exposure
+
+```{r}
+velo_summary <- df2 %>%
+  summarise(
+    avg_velo = mean(release_speed, na.rm = TRUE),
+    p90_velo = quantile(release_speed, 0.90, na.rm = TRUE),
+    p95_velo = quantile(release_speed, 0.95, na.rm = TRUE),
+    n = n(),
+    .by = player
+  )
+
+velo_summary %>% gt() %>% fmt_number(columns = c(avg_velo, p90_velo, p95_velo), decimals = 2)
+```
+
+```{r}
+ggplot(df2, aes(x = release_speed, fill = player)) +
+  geom_density(alpha = 0.35) +
+  labs(title = "Velocity distribution of pitches faced", x = "Release speed (mph)", y = "Density")
+```
+
+## 4.3 Movement exposure (pfx_x vs pfx_z)
+
+```{r}
+ggplot(df2, aes(x = pfx_x, y = pfx_z)) +
+  geom_point(alpha = 0.2) +
+  facet_wrap(~player) +
+  labs(title = "Movement exposure (pfx_x vs pfx_z)", x = "Horizontal movement (pfx_x)", y = "Vertical movement (pfx_z)")
+```
+
+## 4.4 Pitch-mix complexity (entropy)
+
+Higher entropy = more diverse pitch mix (harder to game-plan).
+
+```{r}
+pitch_entropy <- df2 %>%
+  filter(!is.na(pitch_type)) %>%
+  count(player, pitch_type) %>%
+  group_by(player) %>%
+  summarise(pitch_entropy = entropy(n), .groups = "drop")
+
+pitch_entropy %>% gt() %>% fmt_number(columns = pitch_entropy, decimals = 3)
+```
+
+---
+
+# 5) Opening Day Readiness Index (Exposure-based)
+
+Create an **exposure-based readiness index** for Crawford relative to MLB (Rojas = 1.00 baseline).
+
+Components:
+- **Velocity Index** (avg release speed)
+- **Breaking-Ball Rate Index** (share of SL/CU/KC/SV faced)
+- **Entropy Index** (pitch-mix diversity)
+
+Weights (tunable):
+- 0.45 velocity
+- 0.35 breaking rate
+- 0.20 entropy
+
+```{r}
+break_types <- c("SL", "CU", "KC", "SV")
+
+readiness_components <- df2 %>%
+  summarise(
+    avg_velo = mean(release_speed, na.rm = TRUE),
+    breaking_rate = mean(pitch_type %in% break_types, na.rm = TRUE),
+    .by = player
+  ) %>%
+  left_join(pitch_entropy, by = "player")
+
+mlb_ref <- readiness_components %>% filter(player == "Rojas")
+
+readiness <- readiness_components %>%
+  mutate(
+    velo_index = avg_velo / mlb_ref$avg_velo,
+    breaking_index = breaking_rate / mlb_ref$breaking_rate,
+    entropy_index = pitch_entropy / mlb_ref$pitch_entropy,
+    readiness_index = 0.45 * velo_index + 0.35 * breaking_index + 0.20 * entropy_index
+  ) %>%
+  select(player, readiness_index, velo_index, breaking_index, entropy_index, avg_velo, breaking_rate, pitch_entropy)
+
+readiness %>%
+  gt() %>%
+  fmt_number(columns = c(readiness_index, velo_index, breaking_index, entropy_index, avg_velo, breaking_rate, pitch_entropy), decimals = 3)
+```
+
+**Interpretation guide**
+- `>= 0.95`: MLB-like exposure (Opening Day ready on environment)
+- `0.85–0.95`: borderline (short runway risk)
+- `< 0.85`: not Opening Day ready (environment gap is large)
+
+```{r}
+readiness %>%
+  mutate(
+    tier = case_when(
+      readiness_index >= 0.95 ~ "MLB-like exposure",
+      readiness_index >= 0.85 ~ "Borderline exposure",
+      TRUE ~ "Below MLB exposure"
+    )
+  ) %>%
+  select(player, readiness_index, tier) %>%
+  gt() %>%
+  fmt_number(columns = readiness_index, decimals = 3)
+```
+
+---
+
+# 6) Opening Day recommendation
+
+Convert the readiness result into a **decision statement**.
+
+```{r}
+crawford_readiness <- readiness %>% filter(player == "Crawford") %>% pull(readiness_index)
+
+opening_day_rec <- ifelse(
+  is.na(crawford_readiness),
+  "Insufficient data to compute readiness index.",
+  ifelse(crawford_readiness >= 0.95,
+         "START CRAWFORD (MLB-like exposure achieved)",
+         "START ROJAS (lower downside risk; Crawford exposure gap remains)")
+)
+
+opening_day_tbl <- tibble(
+  decision = "Opening Day starter",
+  recommendation = opening_day_rec,
+  crawford_readiness_index = crawford_readiness
+)
+
+opening_day_tbl %>% gt() %>% fmt_number(columns = crawford_readiness_index, decimals = 3)
+```
+
+---
+
+# 7) Call-up trigger model: When do we call up Crawford?
+
+The call-up is gated by **three conditions**:
+
+**Gate A — Environment exposure stabilizes**
+- Crawford sustains **30-day rolling Readiness Index >= 0.95**
+
+**Gate B — Process performance against MLB-like pitches**
+- Crawford’s swing decisions and contact are acceptable:
+  - `Whiff%` on high-velo pitches (95+)
+  - `Chase%` (swings out of the zone)
+  - `Zone contact%` (swings in-zone that are not whiffs)
+
+**Gate C — Incumbent value trigger**
+- Rojas is under performing (process metrics deteriorate), or there is an injury/roster need.
+- With only pitch data, a *process-based* trigger is implemented:
+  - Rojas chase or whiff rates rise materially above his baseline.
+
+> Note: Gate C is typically strongest with outcomes (wOBA/wRC+) and roster constraints. Here, implement it using *process*.
+
+## 7.1 Gate A — 30-day rolling readiness index
+
+Compute daily environment features for Crawford, then a 30-day rolling mean.
+
+```{r}
+# Daily environment summary for Crawford
+c_env_daily <- df2 %>%
+  filter(player == "Crawford") %>%
+  group_by(game_date) %>%
+  summarise(
+    avg_velo = mean(release_speed, na.rm = TRUE),
+    breaking_rate = mean(pitch_type %in% break_types, na.rm = TRUE),
+    pitch_entropy = entropy(table(pitch_type)),
+    n = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(game_date)
+
+# Reference values from MLB environment (Rojas)
+ref_avg_velo <- readiness_components %>% filter(player == "Rojas") %>% pull(avg_velo)
+ref_breaking <- readiness_components %>% filter(player == "Rojas") %>% pull(breaking_rate)
+ref_entropy  <- pitch_entropy %>% filter(player == "Rojas") %>% pull(pitch_entropy)
+
+# Readiness index each day + 30-day roll
+c_env_daily <- c_env_daily %>%
+  mutate(
+    velo_index = avg_velo / ref_avg_velo,
+    breaking_index = breaking_rate / ref_breaking,
+    entropy_index = pitch_entropy / ref_entropy,
+    readiness_index = 0.45 * velo_index + 0.35 * breaking_index + 0.20 * entropy_index,
+    readiness_30d = zoo::rollmean(readiness_index, k = 30, fill = NA, align = "right")
+  )
+
+# Gate A dates where Crawford is "call-up eligible" on exposure
+gateA_dates <- c_env_daily %>% filter(!is.na(readiness_30d) & readiness_30d >= 0.95)
+gateA_dates %>% slice_head(n = 10) %>% gt() %>% fmt_number(columns = c(readiness_index, readiness_30d), decimals = 3)
+```
+
+```{r}
+ggplot(c_env_daily, aes(x = game_date, y = readiness_30d)) +
+  geom_line() +
+  geom_hline(yintercept = 0.95, linetype = "dashed") +
+  labs(title = "Crawford 30-day rolling Readiness Index (Gate A)", x = "Date", y = "30-day readiness index")
+```
+
+## 7.2 Gate B — Process performance
+
+Define:
+- `HighVelo`: 95+ mph
+- `Whiff%`: whiffs / swings
+- `Chase%`: swings on pitches out of zone / swings
+- `ZoneContact%`: (swings in-zone that are not whiffs) / (swings in-zone)
+
+```{r}
+process_by_player <- df2 %>%
+  mutate(
+    high_velo = release_speed >= 95,
+    swing_in_zone = is_swing & in_strike_zone,
+    swing_out_zone = is_swing & !in_strike_zone
+  ) %>%
+  summarise(
+    swings = sum(is_swing, na.rm = TRUE),
+    whiffs = sum(is_whiff, na.rm = TRUE),
+    whiff_rate = ifelse(swings > 0, whiffs / swings, NA_real_),
+
+    swings_high_velo = sum(is_swing & high_velo, na.rm = TRUE),
+    whiffs_high_velo = sum(is_whiff & high_velo, na.rm = TRUE),
+    whiff_high_velo = ifelse(swings_high_velo > 0, whiffs_high_velo / swings_high_velo, NA_real_),
+
+    chase_swings = sum(swing_out_zone, na.rm = TRUE),
+    chase_rate = ifelse(swings > 0, chase_swings / swings, NA_real_),
+
+    swings_in_zone = sum(swing_in_zone, na.rm = TRUE),
+    zone_whiffs = sum(is_whiff & in_strike_zone, na.rm = TRUE),
+    zone_contact = ifelse(swings_in_zone > 0, (swings_in_zone - zone_whiffs) / swings_in_zone, NA_real_),
+    .by = player
+  )
+
+process_by_player %>%
+  gt() %>%
+  fmt_percent(columns = c(whiff_rate, whiff_high_velo, chase_rate, zone_contact), decimals = 1) %>%
+  fmt_number(columns = c(swings, whiffs, swings_high_velo, whiffs_high_velo, chase_swings, swings_in_zone, zone_whiffs), decimals = 0)
+```
+
+### Gate B rule (default)
+Call-up eligible if Crawford meets **2 of 3**:
+- `whiff_high_velo <= rojas_whiff_high_velo`
+- `chase_rate <= rojas_chase_rate`
+- `zone_contact >= rojas_zone_contact`
+
+```{r}
+pb <- process_by_player
+c_b <- pb %>% filter(player == "Crawford")
+r_b <- pb %>% filter(player == "Rojas")
+
+gateB_checks <- tibble(
+  check = c("Whiff% vs 95+ <= Rojas", "Chase% <= Rojas", "ZoneContact% >= Rojas"),
+  pass = c(
+    c_b$whiff_high_velo <= r_b$whiff_high_velo,
+    c_b$chase_rate <= r_b$chase_rate,
+    c_b$zone_contact >= r_b$zone_contact
+  )
+) %>%
+  mutate(pass = ifelse(is.na(pass), FALSE, pass))
+
+gateB_passes <- sum(gateB_checks$pass) >= 2
+
+gateB_checks %>% gt()
+tibble(GateB_passes = gateB_passes) %>% gt()
+```
+
+## 7.3 Gate C — Incumbent process deterioration trigger (Rojas)
+
+With only pitch-level fields, track whether Rojas’ process is deteriorating (e.g., chase rises, zone contact falls).
+
+A simple rule:
+- Compute Rojas’ **rolling 30-day** chase and zone contact
+- If either crosses a “bad” threshold (e.g., chase > baseline + 2 SD or zone contact < baseline - 2 SD), we consider Gate C satisfied.
+
+```{r}
+rojas_daily <- df2 %>%
+  filter(player == "Rojas") %>%
+  group_by(game_date) %>%
+  summarise(
+    swings = sum(is_swing, na.rm = TRUE),
+    chase_rate = ifelse(swings > 0, sum(is_chase, na.rm = TRUE) / swings, NA_real_),
+    swings_in_zone = sum(is_swing & in_strike_zone, na.rm = TRUE),
+    zone_contact = ifelse(swings_in_zone > 0,
+                          (swings_in_zone - sum(is_whiff & in_strike_zone, na.rm = TRUE)) / swings_in_zone,
+                          NA_real_),
+    .groups = "drop"
+  ) %>%
+  arrange(game_date) %>%
+  mutate(
+    chase_30d = zoo::rollmean(chase_rate, k = 30, fill = NA, align = "right"),
+    zone_contact_30d = zoo::rollmean(zone_contact, k = 30, fill = NA, align = "right")
+  )
+
+# Baseline (mean/sd) from available Rojas daily values
+base_chase_mu <- mean(rojas_daily$chase_rate, na.rm = TRUE)
+base_chase_sd <- sd(rojas_daily$chase_rate, na.rm = TRUE)
+base_zone_mu  <- mean(rojas_daily$zone_contact, na.rm = TRUE)
+base_zone_sd  <- sd(rojas_daily$zone_contact, na.rm = TRUE)
+
+rojas_flags <- rojas_daily %>%
+  mutate(
+    chase_flag = !is.na(chase_30d) & chase_30d > (base_chase_mu + 2 * base_chase_sd),
+    zone_flag  = !is.na(zone_contact_30d) & zone_contact_30d < (base_zone_mu - 2 * base_zone_sd),
+    gateC = chase_flag | zone_flag
+  )
+
+rojas_flags %>% filter(gateC) %>% slice_head(n = 10) %>% gt()
+```
+
+```{r}
+ggplot(rojas_flags, aes(x = game_date, y = chase_30d)) +
+  geom_line() +
+  geom_hline(yintercept = base_chase_mu + 2*base_chase_sd, linetype = "dashed") +
+  labs(title = "Rojas rolling 30-day chase rate (Gate C trigger)", x = "Date", y = "30-day chase rate")
+
+ggplot(rojas_flags, aes(x = game_date, y = zone_contact_30d)) +
+  geom_line() +
+  geom_hline(yintercept = base_zone_mu - 2*base_zone_sd, linetype = "dashed") +
+  labs(title = "Rojas rolling 30-day zone contact (Gate C trigger)", x = "Date", y = "30-day zone contact")
+```
+
+---
+
+# 8) Final call-up recommendation
+
+Combine gates:
+
+- **Gate A:** Any date exists where Crawford's 30-day readiness >= 0.95
+- **Gate B:** Crawford meets 2 of 3 process checks vs Rojas
+- **Gate C:** Rojas shows process deterioration (or a roster need; here we approximate via process flags)
+
+```{r}
+gateA_pass <- nrow(gateA_dates) > 0
+gateC_pass <- any(rojas_flags$gateC, na.rm = TRUE)
+
+callup_rec <- case_when(
+  gateA_pass & gateB_passes & gateC_pass ~ "CALL UP CRAWFORD (A+B+C satisfied)",
+  gateA_pass & gateB_passes ~ "CALL UP READY (A+B satisfied). WAIT FOR ROSTER/TRIGGER (C).",
+  gateA_pass ~ "EXPOSURE READY (A satisfied). NEED PROCESS IMPROVEMENT (B) AND/OR TRIGGER (C).",
+  TRUE ~ "HOLD: Crawford exposure gap remains (A not satisfied)."
+)
+
+decision_tbl <- tibble(
+  GateA_exposure_ready = gateA_pass,
+  GateB_process_ready = gateB_passes,
+  GateC_incumbent_trigger = gateC_pass,
+  Recommendation = callup_rec
+)
+
+decision_tbl %>% gt()
+```
+
+---
+
+# 9) Summary tables for memo
+
+```{r}
+memo_env <- readiness %>%
+  select(player, readiness_index, avg_velo, breaking_rate, pitch_entropy) %>%
+  mutate(
+    note = case_when(
+      player == "Rojas" ~ "MLB baseline (experienced MLB environment)",
+      readiness_index >= 0.95 ~ "MLB-like exposure (low environment risk)",
+      readiness_index >= 0.85 ~ "Borderline exposure (moderate risk)",
+      TRUE ~ "Below MLB exposure (higher risk)"
+    )
+  )
+
+memo_env %>%
+  gt() %>%
+  fmt_number(columns = c(readiness_index, avg_velo, breaking_rate, pitch_entropy), decimals = 3)
+```
+
+```{r}
+memo_process <- process_by_player %>%
+  select(player, whiff_high_velo, chase_rate, zone_contact) %>%
+  gt() %>%
+  fmt_percent(columns = c(whiff_high_velo, chase_rate, zone_contact), decimals = 1)
+
+memo_process
+```
